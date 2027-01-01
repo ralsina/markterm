@@ -43,6 +43,8 @@ dependencies:
     github: ralsina/sixteen
   tablo:
     github: hutou/tablo
+  uniwidth:
+    github: naqvis/uni_char_width
   term-color:
     github: crystal-term/color
   term-screen:
