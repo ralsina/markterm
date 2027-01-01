@@ -30,8 +30,6 @@ module Markd
     @table_data : Array(Array(String)) = [] of Array(String)
     @table_alignments : Array(String) = [] of String
     @current_row : Array(String) = [] of String
-    @cell_placeholders : Array(Tuple(String, String)) = [] of Tuple(String, String)
-    @placeholder_index = 0
     @max_width : Int32?
     @block_buffer = ""
     @in_wrappable_block = false
@@ -554,48 +552,29 @@ module Markd
         # Use collected cell content, or fall back to text from first child
         cell_text = @cell_content.empty? ? (node.first_child?.try(&.text) || "") : @cell_content
 
-        if cell_text.includes?("\e")
-          @current_row << words_to_placeholders(cell_text)
-        else
-          @current_row << cell_text
-        end
+        @current_row << cell_text
         @cell_content = ""
       end
     end
 
-    # Represent a styled cell as placeholder characters so tablo's
-    # width math works on visible length. Each whitespace-separated
-    # word gets its own marker run, and real spaces are kept between
-    # runs, so tablo can wrap the cell at word boundaries.
-    private def words_to_placeholders(cell_text : String) : String
-      # A part with no visible characters is a pure escape sequence:
-      # it terminates the previous word, or opens the next one
-      parts = [] of String
-      cell_text.split(/\s+/).each do |part|
-        next if part.empty?
-        if visible_length(part) == 0
-          if parts.empty?
-            parts << part
-          else
-            parts[-1] += part
-          end
-        elsif !parts.empty? && visible_length(parts[-1]) == 0
-          parts[-1] += part
+    # Let Tablo size and wrap the actual visible graphemes. Reapply ANSI
+    # styling only after layout, so a wide glyph can never be split into
+    # two one-column placeholders.
+    private def table_styler
+      offsets = {} of Tuple(Int32, Int32) => Int32
+      ->(value : Tablo::CellType, coords : Tablo::Cell::Data::Coords, content : String, line_index : Int32) {
+        styled = value.as(String)
+        if styled.includes?("\e") && !content.empty?
+          key = {coords.row_index, coords.column_index}
+          offset = line_index == 0 ? 0 : (offsets[key]? || 0)
+          plain = strip_osc8(strip_ansi(styled))
+          start = plain.index(content, offset) || offset
+          offsets[key] = start + content.size
+          styled_fragment(styled, start, content.size)
         else
-          parts << part
+          content
         end
-      end
-      return cell_text if parts.empty?
-
-      result = String::Builder.new
-      parts.each_with_index do |part, index|
-        result << " " if index > 0
-        marker = (0xE000 + @placeholder_index).chr.to_s
-        result << marker * visible_length(part)
-        @cell_placeholders << {marker * visible_length(part), part}
-        @placeholder_index += 1
-      end
-      result.to_s
+      }
     end
 
     private def render_table
@@ -604,10 +583,18 @@ module Markd
       header = @table_data[0]
       body = @table_data[1..-1]
 
-      table = Tablo::Table.new(body, border: Tablo::Border.new(Tablo::Border::PreSet::Modern)) do |table_builder|
+      # Colorize has already decided whether escapes belong in the output,
+      # including --color and --links when piping. Allow Tablo to restore them.
+      previous_tty_only = Tablo::Config.styler_tty_only?
+      Tablo::Config.styler_tty_only = false
+      formatter = ->(value : Tablo::CellType) { strip_osc8(strip_ansi(value.as(String))) }
+      table = Tablo::Table.new(body,
+        border: Tablo::Border.new(Tablo::Border::PreSet::Modern),
+        header_formatter: formatter, body_formatter: formatter,
+        header_styler: table_styler, body_styler: table_styler) do |table_builder|
         header.each_with_index do |title, idx|
           align = alignment_to_tablo(@table_alignments[idx]? || "")
-          table_builder.add_column(title, body_alignment: align, header_alignment: align) { |row| row[idx] }
+          table_builder.add_column(idx, header: title, body_alignment: align, header_alignment: align) { |row| row[idx] }
         end
       end
 
@@ -625,69 +612,33 @@ module Markd
         end
       end
 
-      result = restore_styled_cells(result)
-
       print result
-      @cell_placeholders.clear
-      @placeholder_index = 0
+    ensure
+      Tablo::Config.styler_tty_only = previous_tty_only unless previous_tty_only.nil?
     end
 
-    # Replace the placeholder characters with the styled cell content
-    # they stand for. Tablo's wrapping may split a placeholder run
-    # across lines, so match runs of marker characters and hand each
-    # run its share of the styled text, in order.
-    private def restore_styled_cells(result : String) : String
-      return result if @cell_placeholders.empty?
-
-      offsets = {} of Char => Int32
-      @cell_placeholders.each_with_index do |_, index|
-        offsets[(0xE000 + index).chr] = 0
-      end
-
-      String.build do |builder|
-        index = 0
-        while index < result.size
-          char = result[index]
-          if offsets.has_key?(char)
-            run_start = index
-            while index < result.size && result[index] == char
-              index += 1
-            end
-            styled, offset = @cell_placeholders[char.ord - 0xE000][1], offsets[char]
-            builder << styled_fragment(styled, offset, index - run_start)
-            offsets[char] = offset + index - run_start
+    # Offsets are codepoint positions in Tablo's plain text, rather than
+    # terminal columns. Replay preceding escapes to restore the active style
+    # on continuation lines, then close it before the padding and border.
+    private def styled_fragment(styled : String, offset : Int32, length : Int32) : String
+      String.build do |fragment|
+        visible_seen = 0
+        reader = Char::Reader.new(styled)
+        while reader.has_next? && visible_seen < offset + length
+          char = reader.current_char
+          if char == '\e'
+            sequence = SGR_OR_OSC8.match_at_byte_index(styled, reader.pos).try(&.[0]) || char.to_s
+            fragment << sequence
+            reader.pos += sequence.bytesize
           else
-            builder << char
-            index += 1
+            fragment << char if visible_seen >= offset
+            visible_seen += 1
+            reader.next_char
           end
         end
+        fragment << "\e]8;;\e\\" if styled.includes?("\e]8;;")
+        fragment << "\e[0m"
       end
-    end
-
-    # Extract a fragment of a styled string: run_length visible
-    # characters starting at visible offset, keeping the escape
-    # sequences that fall inside the fragment
-    private def styled_fragment(styled : String, offset : Int32, run_length : Int32) : String
-      fragment = String::Builder.new
-      visible_seen = 0
-      emitting = false
-      index = 0
-
-      while index < styled.size
-        char = styled[index]
-        if char == '\e'
-          sequence = SGR_OR_OSC8.match(styled, index).try(&.[0]) || char.to_s
-          fragment << sequence if emitting && visible_seen < offset + run_length
-          index += sequence.size
-        else
-          emitting = true if !emitting && visible_seen == offset
-          break if emitting && visible_seen >= offset + run_length
-          fragment << char if emitting
-          visible_seen += 1
-          index += 1
-        end
-      end
-      fragment.to_s
     end
 
     private def alignment_to_tablo(align : String) : Tablo::Justify

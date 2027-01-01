@@ -21,6 +21,14 @@ describe "Terminal" do
       Terminal.display_width("e\u{0301}").should eq(1)
     end
 
+    it "counts joined emoji as a single grapheme" do
+      Terminal.display_width("👩‍💻").should eq(2)
+    end
+
+    it "keeps ambiguous punctuation and borders narrow" do
+      Terminal.display_width("│─·—").should eq(4)
+    end
+
     it "counts zero-width codepoints as zero columns" do
       Terminal.display_width("a\u{200B}b").should eq(2)
       Terminal.display_width("😀\u{FE0F}").should eq(2)
